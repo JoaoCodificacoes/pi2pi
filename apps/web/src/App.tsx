@@ -17,6 +17,7 @@ type Phase =
   | 'error';
 
 const CHANNELS = 5; // id 0 = control, ids 1..4 = data (SPEC §1)
+export const BUILD_ID = 'v8';
 
 const STUN: RTCIceServer[] = [
   { urls: 'stun:stun.cloudflare.com:3478' },
@@ -65,6 +66,7 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
   const [error, setError] = useState('');
   const [qr, setQr] = useState('');
   const [copied, setCopied] = useState(false);
+  const [peerCount, setPeerCount] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const dirRef = useRef<HTMLInputElement>(null);
 
@@ -240,6 +242,7 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
         const ridx = (msg as { ridx?: number; to?: number }).ridx ?? (msg as { to?: number }).to ?? 0;
         if (msg.kind === 'peer-joined') {
           // a π opened the link: create its session + send the offer now
+          setPeerCount((n) => n + 1);
           await ensureSession(ridx);
         } else if (msg.kind === 'sdp' && msg.from === 'receiver') {
           const session = await ensureSession(ridx);
@@ -273,7 +276,7 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
       <h1>
         π<span>2</span>π
       </h1>
-      <p className="tag">files, pi to pi — no servers in between</p>
+      <p className="tag">files, pi to pi — no servers in between <span style={{ color: '#4a5568' }}>[{BUILD_ID}]</span></p>
 
       {phase === 'idle' && (
         <>
@@ -361,6 +364,12 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
         <>
           <p className="status">
             Armed. Zero bytes move until a π opens this — keep this tab open.
+            {peerCount > 0 && (
+              <span className="ok">
+                {' '}
+                {peerCount} π{peerCount > 1 ? 's' : ''} joined — connecting…
+              </span>
+            )}
           </p>
           <div className="link" title="Select and copy manually if the button fails">
             {link || 'arming…'}
@@ -530,7 +539,7 @@ function ReceiverView({ roomCode }: { roomCode: string }) {
       <h1>
         π<span>2</span>π
       </h1>
-      <p className="tag">catching a file, pi to pi</p>
+      <p className="tag">catching a file, pi to pi <span style={{ color: '#4a5568' }}>[{BUILD_ID}]</span></p>
       {phase === 'waiting-gesture' && (
         <>
           <p className="status">A π is offering you a file. Catch it?</p>
