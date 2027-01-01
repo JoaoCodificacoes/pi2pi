@@ -1,0 +1,312 @@
+import { useEffect, useRef, useState } from 'react';
+import { RoomConnection, createRoom } from './lib/signal';
+import { Receiver, Sender, armTransfer, type Progress } from './lib/transfer';
+import { buildLink, parseLinkFragment, b64uDecode } from './lib/crypto';
+import { decodeFrame, FrameType } from '../../../packages/protocol/src/index';
+
+type Phase =
+  | 'idle'
+  | 'preparing' // sender: chunking + hashing
+  | 'armed' // sender: link ready, zero bytes moving
+  | 'connecting'
+  | 'waiting-gesture' // receiver: needs the "Catch" click (save picker is gesture-gated)
+  | 'transferring'
+  | 'done'
+  | 'error';
+
+const CHANNELS = 5; // id 0 = control, ids 1..4 = data (SPEC §1)
+
+const ICE: RTCConfiguration = {
+  iceServers: [
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:stun.l.google.com:19302' },
+  ],
+};
+
+function fmt(n: number): string {
+  if (n > 1024 ** 3) return (n / 1024 ** 3).toFixed(1) + ' GB';
+  if (n > 1024 ** 2) return (n / 1024 ** 2).toFixed(1) + ' MB';
+  return (n / 1024).toFixed(0) + ' KB';
+}
+
+export function App() {
+  const path = location.pathname;
+  const receiveMatch = path.match(/^\/r\/([A-Za-z0-9]{6,64})$/);
+  return receiveMatch ? <ReceiverView roomCode={receiveMatch[1]} /> : <SenderView />;
+}
+
+// ---------------- sender ----------------
+
+function SenderView() {
+  const [file, setFile] = useState<File | null>(null);
+  const [phase, setPhase] = useState<Phase>('idle');
+  const [link, setLink] = useState('');
+  const [progress, setProgress] = useState<Progress>({ sent: 0, total: 0 });
+  const [error, setError] = useState('');
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  async function arm() {
+    if (!file) return;
+    setPhase('preparing');
+    try {
+      const armed = await armTransfer(file); // CDC chunks + hashes + merkle root
+      const roomCode = await createRoom();
+      setLink(buildLink(location.origin, roomCode, armed.seed, armed.merkleRoot));
+      setPhase('armed');
+
+      const rc = await RoomConnection.connect(roomCode);
+      const pc = new RTCPeerConnection(ICE);
+      const sender = new Sender(armed.seed);
+      const channels = sender.attach(pc, CHANNELS, 512 * 1024);
+      const control = channels[0];
+      control.binaryType = 'arraybuffer';
+      channels.forEach((c) => (c.binaryType = 'arraybuffer'));
+
+      pc.onicecandidate = (e) => {
+        if (e.candidate) rc.send({ kind: 'ice', from: 'sender', candidate: e.candidate.toJSON() });
+      };
+
+      let ledgerSent = false;
+      const onOpen = async () => {
+        if (ledgerSent) return;
+        ledgerSent = true;
+        setPhase('transferring');
+        await sender.start(file, armed.ledger, setProgress);
+        setPhase('done');
+      };
+      control.onopen = onOpen;
+      control.onmessage = (ev) => {
+        try {
+          const frame = decodeFrame(ev.data as ArrayBuffer);
+          if (frame.type === FrameType.LEDGER_ACK || frame.type === FrameType.HAVE) {
+            sender.onControl(frame);
+          }
+        } catch {
+          /* ignore malformed */
+        }
+      };
+
+      rc.on(async (msg) => {
+        if (msg.kind === 'sdp' && msg.from === 'receiver') {
+          await pc.setRemoteDescription({ type: 'answer', sdp: (msg as { sdp: string }).sdp });
+        } else if (msg.kind === 'ice' && msg.from === 'receiver') {
+          await pc.addIceCandidate((msg as { candidate: RTCIceCandidateInit }).candidate);
+        }
+      });
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      rc.send({ kind: 'sdp', from: 'sender', sdp: offer.sdp! });
+    } catch (e) {
+      setError(String(e));
+      setPhase('error');
+    }
+  }
+
+  return (
+    <div className="card">
+      <h1>
+        π<span>2</span>π
+      </h1>
+      <p className="tag">files, pi to pi — no servers in between</p>
+
+      {phase === 'idle' && (
+        <>
+          <div className="drop" onClick={() => inputRef.current?.click()}>
+            <b>Drop a file</b> or click to choose — any size, nothing is uploaded anywhere
+          </div>
+          <input
+            ref={inputRef}
+            type="file"
+            hidden
+            onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+          />
+          {file && (
+            <div className="file">
+              <span className="name">{file.name}</span>
+              <span className="size">{fmt(file.size)}</span>
+            </div>
+          )}
+          <button disabled={!file} onClick={arm}>
+            Arm link
+          </button>
+        </>
+      )}
+
+      {phase === 'preparing' && <p className="status">Cutting content-defined chunks + hashing…</p>}
+
+      {(phase === 'armed' || phase === 'connecting') && (
+        <>
+          <p className="status">
+            Armed. Zero bytes move until a π opens this — keep this tab open.
+          </p>
+          <div className="link" onClick={() => navigator.clipboard?.writeText(link)}>
+            {link || 'arming…'} <span style={{ color: '#8a91a6' }}>(click to copy)</span>
+          </div>
+        </>
+      )}
+
+      {phase === 'transferring' && <ProgressView p={progress} label="Beaming" />}
+      {phase === 'done' && <p className="status ok">✓ Beamed to every connected π.</p>}
+      {phase === 'error' && <p className="status err">Error: {error}</p>}
+    </div>
+  );
+}
+
+// ---------------- receiver ----------------
+
+function ReceiverView({ roomCode }: { roomCode: string }) {
+  const [phase, setPhase] = useState<Phase>('waiting-gesture');
+  const [progress, setProgress] = useState<Progress>({ sent: 0, total: 0 });
+  const [error, setError] = useState('');
+  const [mode, setMode] = useState<'fsa' | 'memory' | ''>('');
+  const startedRef = useRef(false);
+
+  async function catchFile() {
+    if (startedRef.current) return;
+    startedRef.current = true;
+    setPhase('connecting');
+    const frag = parseLinkFragment();
+    if (!frag) {
+      setError('link is missing its key fragment');
+      setPhase('error');
+      return;
+    }
+    try {
+      const rc = await RoomConnection.connect(roomCode);
+      const pc = new RTCPeerConnection(ICE);
+      const receiver = new Receiver(b64uDecode(frag.k), frag.m);
+
+      // negotiated channels must match the sender's ids exactly
+      const channels: RTCDataChannel[] = [];
+      for (let i = 0; i < CHANNELS; i++) {
+        const ch = pc.createDataChannel('pi2pi-' + i, { ordered: true, negotiated: true, id: i });
+        ch.binaryType = 'arraybuffer';
+        channels.push(ch);
+      }
+      const control = channels[0];
+
+      pc.onicecandidate = (e) => {
+        if (e.candidate) rc.send({ kind: 'ice', from: 'receiver', candidate: e.candidate.toJSON() });
+      };
+
+      let ackTimer: ReturnType<typeof setInterval> | null = null;
+      control.onmessage = async (ev) => {
+        try {
+          const frame = decodeFrame(ev.data as ArrayBuffer);
+          if (frame.type === FrameType.LEDGER) {
+            const ok = await receiver.ingestLedger(frame);
+            if (!ok) {
+              setError('ledger failed Merkle verification against the link');
+              setPhase('error');
+              return;
+            }
+            control.send(new Uint8Array([FrameType.LEDGER_ACK]));
+            const mode = await receiver.openDestination('pi2pi-file', receiver.ledger?.size ?? 0);
+            setMode(mode);
+            setPhase('transferring');
+            ackTimer = setInterval(() => {
+              receiver.ackBatch(control);
+              if (receiver.isComplete()) ackTimer && clearInterval(ackTimer);
+            }, 250);
+          } else if (frame.type === FrameType.CHUNK) {
+            const done = await receiver.onChunk(frame, setProgress);
+            if (done) {
+              if (ackTimer) clearInterval(ackTimer);
+              receiver.ackBatch(control);
+              const caught = await receiver.finish();
+              if (caught) {
+                const url = URL.createObjectURL(caught.blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = caught.name;
+                a.click();
+                URL.revokeObjectURL(url);
+              }
+              setPhase('done');
+            }
+          } else if (frame.type === FrameType.HAVE) {
+            void 0; // receiver→sender only
+          }
+        } catch (e) {
+          setError(String(e));
+          setPhase('error');
+        }
+      };
+
+      // data channels deliver CHUNK frames (striped by the sender)
+      channels.slice(1).forEach((ch) => {
+        ch.onmessage = (ev) => control.onmessage?.(ev);
+      });
+
+      rc.on(async (msg) => {
+        if (msg.kind === 'sdp' && msg.from === 'sender') {
+          await pc.setRemoteDescription({ type: 'offer', sdp: (msg as { sdp: string }).sdp });
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          rc.send({ kind: 'sdp', from: 'receiver', sdp: answer.sdp! });
+        } else if (msg.kind === 'ice' && msg.from === 'sender') {
+          await pc.addIceCandidate((msg as { candidate: RTCIceCandidateInit }).candidate);
+        } else if (msg.kind === 'peer-left') {
+          if (!receiver.isComplete()) {
+            setError('sender left before the file finished');
+            setPhase('error');
+          }
+        }
+      });
+    } catch (e) {
+      setError(String(e));
+      setPhase('error');
+    }
+  }
+
+  return (
+    <div className="card">
+      <h1>
+        π<span>2</span>π
+      </h1>
+      <p className="tag">catching a file, pi to pi</p>
+      {phase === 'waiting-gesture' && (
+        <>
+          <p className="status">A π is offering you a file. Catch it?</p>
+          <button onClick={catchFile}>Catch the file</button>
+          <p className="status" style={{ marginTop: 12 }}>
+            You'll choose where to save it (Chromium) — the bytes come straight
+            from the sender's browser.
+          </p>
+        </>
+      )}
+      {phase === 'connecting' && <p className="status">Connecting to the sender's π…</p>}
+      {phase === 'transferring' && (
+        <>
+          <ProgressView p={progress} label="Catching" />
+          {mode === 'memory' && progress.total > 2 * 1024 ** 3 && (
+            <p className="status warn">
+              Browser without disk-streaming — over 2 GB may fail. Chromium recommended for big files.
+            </p>
+          )}
+        </>
+      )}
+      {phase === 'done' && (
+        <p className="status ok">
+          ✓ Caught{mode === 'fsa' ? ' — saved to disk' : ' — download started'}. Merkle-verified
+          against the link.
+        </p>
+      )}
+      {phase === 'error' && <p className="status err">Error: {error}</p>}
+    </div>
+  );
+}
+
+function ProgressView({ p, label }: { p: Progress; label: string }) {
+  const pct = p.total ? Math.round((p.sent / p.total) * 100) : 0;
+  return (
+    <>
+      <div className="bar">
+        <div style={{ width: `${pct}%` }} />
+      </div>
+      <p className="status">
+        {label}… {pct}% · {fmt(p.sent)} / {fmt(p.total)}
+      </p>
+    </>
+  );
+}
