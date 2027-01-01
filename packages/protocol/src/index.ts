@@ -118,11 +118,14 @@ export function encodeHello(c: HelloCaps): Uint8Array<ArrayBuffer> {
 // per SPEC §4). Merkle leaves = chunk hashes in ledger order; the root is
 // pinned in the link fragment, so a tampered ledger can never verify. ----
 export interface LedgerEntry {
-  name: string;
-  size: number;
+  // M8b: multi-file rooms. The ledger IS the container — files[] is the
+  // directory, chunks carry a fileIdx. Receiver packages them either as
+  // separate files (FSA directory) or a single zip (fflate, memory mode).
+  files: { name: string; size: number }[];
+  totalSize: number;
   merkleRoot: string; // b64u — must equal the link's m param
   noncePrefix: string; // b64u — 8-byte GCM nonce prefix
-  chunks: { id: number; offset: number; size: number; encoding: number; sha256: string }[];
+  chunks: { id: number; fileIdx: number; offset: number; size: number; encoding: number; sha256: string }[];
 }
 
 export function encodeLedger(entry: LedgerEntry): Uint8Array<ArrayBuffer> {
