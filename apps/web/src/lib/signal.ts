@@ -9,6 +9,7 @@ export class RoomConnection {
   ws: WebSocket;
   role!: Role;
   private handlers = new Set<(msg: SignalMessage) => void>();
+  private early: SignalMessage[] = []; // messages before first handler attaches
 
   private constructor(ws: WebSocket) {
     this.ws = ws;
@@ -25,6 +26,10 @@ export class RoomConnection {
       ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data as string) as SignalMessage;
         if (msg.kind === 'hello-role') rc.role = msg.role;
+        if (rc.handlers.size === 0 && rc.early.length < 50) {
+          rc.early.push(msg); // e.g. the offer racing rc.on() registration
+          return;
+        }
         rc.handlers.forEach((h) => h(msg));
       };
       ws.onclose = () => rc.handlers.forEach((h) => h({ kind: 'peer-left' }));
@@ -33,6 +38,10 @@ export class RoomConnection {
 
   on(handler: (msg: SignalMessage) => void): void {
     this.handlers.add(handler);
+    // flush anything that arrived before we were listening
+    const queued = this.early;
+    this.early = [];
+    for (const msg of queued) handler(msg);
   }
 
   send(msg: SignalMessage): void {

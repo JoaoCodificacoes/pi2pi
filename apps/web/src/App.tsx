@@ -382,6 +382,11 @@ function ReceiverView({ roomCode }: { roomCode: string }) {
   const [error, setError] = useState('');
   const [mode, setMode] = useState<'fsa' | 'memory' | ''>('');
   const [health, setHealth] = useState<Health>({ connType: 'unknown', hint: '' });
+  const [connState, setConnState] = useState<string>('');
+  const phaseRef = useRef<Phase>('connecting');
+  useEffect(() => {
+    phaseRef.current = phase;
+  }, [phase]);
   const startedRef = useRef(false);
 
   async function catchFile() {
@@ -465,6 +470,22 @@ function ReceiverView({ roomCode }: { roomCode: string }) {
         if (pc.connectionState === 'connected') setHealth(await probeHealth(pc));
       }, 3000);
 
+      // live connection state + hard timeout: never spin forever silently
+      const stateTimer = setInterval(() => {
+        setConnState(pc.connectionState);
+      }, 500);
+      const timeout = setTimeout(() => {
+        if (pc.connectionState !== 'connected' && phaseRef.current === 'connecting') {
+          setError(
+            pc.connectionState === 'failed'
+              ? 'Could not connect directly to the sender — your networks are blocking the P2P path (this preview has no TURN relay configured). Try the same networks/another browser, or run a deploy with Cloudflare Calls TURN.'
+              : 'Handshake never completed — check the sender kept their armed tab open, then retry with a fresh link.'
+          );
+          setPhase('error');
+        }
+        clearInterval(stateTimer);
+      }, 25_000);
+
       rc.on(async (msg) => {
         if (msg.kind === 'sdp' && msg.from === 'sender') {
           await pc.setRemoteDescription({ type: 'offer', sdp: (msg as { sdp: string }).sdp });
@@ -510,7 +531,11 @@ function ReceiverView({ roomCode }: { roomCode: string }) {
           </p>
         </>
       )}
-      {phase === 'connecting' && <p className="status">Connecting to the sender's π…</p>}
+      {phase === 'connecting' && (
+        <p className="status">
+          Connecting to the sender's π…{connState ? ` (webrtc: ${connState})` : ''}
+        </p>
+      )}
       {phase === 'transferring' && (
         <>
           <ProgressView p={progress} label="Catching" />
