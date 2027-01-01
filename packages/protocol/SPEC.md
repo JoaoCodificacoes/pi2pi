@@ -1,6 +1,8 @@
 # π2π Wire Protocol — SPEC v1
 
-This document is the contract both peers build against. Version byte `0x01`.
+This document is the contract both peers build against. Version byte `0x02`
+(M2: `0x01` → `0x02`; frame length widened u16 → u32, chunk sizing cut to
+wire-sized 256 KiB CDC — see the M2 amendments in §2, §3, §4).
 
 Design thesis: don't invent a protocol — recompose three proven ones:
 URLs (addressing + capability), ZIP (universal container), BitTorrent
@@ -28,10 +30,11 @@ Every message on every channel:
 
 ```
 offset  size  field
-0       1     version     u8 = 0x01
+0       1     version     u8 = 0x02
 1       1     type        u8 (per-table below)
-2       2     length      u16 LE = payload length (max 65535)
-4       ..    payload     `length` bytes
+2       2     reserved    zero (alignment; M1 draft used u16 length here)
+4       4     length      u32 LE = payload length
+8       ..    payload     `length` bytes
 ```
 
 `data` channels carry a *chunk frame* (type 0x20) whose payload is:
@@ -43,9 +46,11 @@ offset  size  field
 16      ..    ciphertext  AES-GCM(chunk plaintext) + 16-byte tag appended
 ```
 
-Chunk plaintext size: up to CHUNK_SIZE = 4 MiB (uncompressed view length
+Chunk plaintext size: up to CHUNK_SIZE = 512 KiB (uncompressed view length
 may differ from stored length for compressed files; the ledger records both,
-see §4). Chunk ordering within a stream is implicit: sender stripes chunk i
+see §4). Ledger chunk == wire chunk: chunks are content-defined at ~256 KiB
+so every chunk fits a single SCTP message (browser max). Chunk ordering
+within a stream is implicit: sender stripes chunk i
 to channel `1 + (i mod N)`; the receiver reassembles by `chunkId`, so no
 sequence numbers are needed on data frames.
 
@@ -53,7 +58,7 @@ sequence numbers are needed on data frames.
 
 | Type | Name | Channel | Payload |
 |---|---|---|---|
-| 0x01 | HELLO | ch0 | JSON-encodable binary struct below |
+| 0x01 | HELLO | ch0 | binary struct below |
 | 0x02 | LEDGER | ch0 | ledger struct, §4 |
 | 0x03 | LEDGER_ACK | ch0 | sha256(ledger bytes) — confirms integrity |
 | 0x04 | READY | ch0 | empty; sender begins scheduling |
@@ -69,12 +74,12 @@ sequence numbers are needed on data frames.
 
 ```
 offset  size  field
-0       1     protoVersion   u8 = 0x01
+0       1     protoVersion   u8 = 0x02
 1       1     role           u8 (0 sender, 1 receiver)
-2       4     transferId     u32 LE (random, from ledger)
-6       1     dataChannels   u8 N (agreed = min of both peers' HELLO)
-7       2     maxChunkBytes  u16 LE (min of both; sender adapts downward)
-9       1     caps            u8 bitmask: bit0 FSA-write, bit1 zstd-wasm,
+2       4     reserved       zero (transferId deferred; M2 peer identity is the ledger root)
+6       2     maxChunkBytes  u16 LE (min of both; sender adapts downward)
+8       1     dataChannels   u8 N (agreed = min of both peers' HELLO)
+9       1     caps           u8 bitmask: bit0 FSA-write, bit1 compression,
                                bit2 swarm, bit3 delta-resync
 ```
 
@@ -101,7 +106,7 @@ offset  size  field
 4       ..    name           UTF-8 (plaintext in the encrypted ledger frame)
 ..      8     rawSize        u64 LE
 ..      8     storedSize     u64 LE (== rawSize unless compressed entry)
-..      1     encoding       u8 (0 STORE, 1 ZSTD3)
+..      1     encoding       u8 (0 STORE, 1 DEFLATE-RAW)
 ..      1     mimeHint       u8 (from entropy sniffer; 0 unknown,
                              1 video, 2 image, 3 archive, 4 text, 5 other)
 ..      4     chunkCount     u32 LE
@@ -110,11 +115,18 @@ offset  size  field
 ```
 
 **Content-defined chunking (CDC):** files are split at content boundaries via
-a rolling-hash (Rabin-style, BUZHASH acceptable) with target chunk size
-4 MiB (min 1 MiB, max 8 MiB). Chunk ids are assigned by the sender as the
+a rolling gear/BuzHash with target chunk size 256 KiB (min 64 KiB, max
+512 KiB — cut for SCTP max message size so a chunk never fragments on the
+wire). Chunk ids are assigned by the sender as the
 ledger order index; chunk *hashes* are content addresses, enabling dedupe
 (identical chunks across transfers or file versions skip re-send) and delta
 resync. Merkle leaves are the chunk hashes in ledger order.
+
+**M2 interim — ledger wire form:** the ledger is sent as a JSON document
+encrypted under the transfer key (fields: `merkleRoot`, `noncePrefix`,
+per-chunk `{id, offset, size, encoding, sha256}`). The packed binary layout
+above is the target form; adoption is a non-breaking change (both peers
+greet with `protoVersion 0x02`).
 
 ## 5. Encryption
 
@@ -124,10 +136,11 @@ resync. Merkle leaves are the chunk hashes in ledger order.
   into (ledgerKey, chunkKeyRoot); then `K_i = SHA-256(K_{i-1})` per chunk
   index i (ledger order). The ledger frame itself is encrypted with
   `chunkKeyRoot` so no server ever sees plaintext metadata.
-- Nonce: 96-bit, composed of 64-bit random per-transfer prefix (in HELLO
-  plaintext? no — in the encrypted ledger) XOR monotonically increasing
-  counter — never reused under the same key.
-- Compression (zstd-3) happens BEFORE encryption; encrypted data is never
+- Nonce: 96-bit = 64-bit random per-transfer prefix (carried in the encrypted
+  ledger as `noncePrefix`) in the high bytes + 32-bit chunk counter in the
+  low bytes — never reused under the same key.
+- Compression (deflate-raw, entropy-sniffed per chunk) happens BEFORE
+  encryption; encrypted data is never
   compressed (it's incompressible).
 - Compromise of any single chunk key exposes no other chunk (ratchet
   forward secrecy; the seed alone regenerates everything, and it never
