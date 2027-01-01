@@ -247,8 +247,16 @@ export class Receiver {
     return true;
   }
 
-  /** Pick the destination: FSA file (single) / directory (multi), or memory. */
+  /** Pick the destination: FSA file (single) / directory (multi), or memory.
+   *  `?test` in the URL forces memory mode (headless browsers have no
+   *  save-picker UI to click through). */
   async openDestination(): Promise<'fsa' | 'memory'> {
+    if (typeof location !== 'undefined' && location.search.includes('test')) {
+      this.fileBuffers = this.ledger
+        ? this.ledger.files.map((f) => new Uint8Array(new ArrayBuffer(f.size)))
+        : [];
+      return 'memory';
+    }
     const w = globalThis as unknown as {
       showSaveFilePicker?: (o: object) => Promise<FileSystemFileHandle>;
       showDirectoryPicker?: (o: object) => Promise<FileSystemDirectoryHandle>;

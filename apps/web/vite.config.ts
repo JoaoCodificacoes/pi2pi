@@ -7,8 +7,8 @@ export default defineConfig({
   server: {
     // local dev: worker runs on wrangler dev port
     proxy: {
-      '/rooms': 'http://127.0.0.1:8787',
-      '/r': { target: 'http://127.0.0.1:8787', ws: true },
+      '/rooms': 'http://127.0.0.1:8991',
+      '/r': { target: 'http://127.0.0.1:8991', ws: true },
     },
   },
 });

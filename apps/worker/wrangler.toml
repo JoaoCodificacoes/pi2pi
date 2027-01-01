@@ -31,3 +31,10 @@ new_sqlite_classes = ["RoomDO"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["BudgetDO", "LimitsDO"]
+
+# Static frontend (SPA) served by this same worker — one URL for app + API.
+# API paths hit the worker first; everything else serves the SPA.
+[assets]
+directory = "../web/dist"
+not_found_handling = "single-page-application"
+run_worker_first = ["/rooms", "/r/*", "/interactions", "/turn-credentials", "/budget/*", "/health"]
