@@ -31,6 +31,7 @@ import {
   sha256,
 } from './crypto';
 import { chunkFile } from './cdc';
+import { decompressIf, shouldCompress } from './compress';
 
 export interface Progress {
   sent: number;
@@ -54,9 +55,11 @@ export interface ArmedTransfer {
 export async function armTransfer(file: File, onProgress?: (bytes: number) => void): Promise<ArmedTransfer> {
   const boundaries = await chunkFile(file, onProgress);
   const chunkHashes: Uint8Array<ArrayBuffer>[] = [];
+  const encodings: number[] = [];
   for (const b of boundaries) {
     const bytes = new Uint8Array(await file.slice(b.offset, b.offset + b.size).arrayBuffer());
     chunkHashes.push(await sha256(bytes));
+    encodings.push(shouldCompress(bytes) ? 1 : 0); // 0 STORE, 1 DEFLATE-RAW
   }
   const root = await merkleRoot(chunkHashes);
   const seed = new Uint8Array(new ArrayBuffer(32));
@@ -73,6 +76,7 @@ export async function armTransfer(file: File, onProgress?: (bytes: number) => vo
       id: b.id,
       offset: b.offset,
       size: b.size,
+      encoding: encodings[i],
       sha256: b64uEncode(chunkHashes[i]),
     })),
   };
@@ -120,8 +124,9 @@ export class Sender {
       const bytes = new Uint8Array(
         await file.slice(chunk.offset, chunk.offset + chunk.size).arrayBuffer()
       );
+      const payload = chunk.encoding === 1 ? await deflate(bytes) : bytes;
       const nonce = makeNonce(this.noncePrefix, chunk.id);
-      const ct = await encryptChunk(this.keys[chunk.id], nonce, bytes);
+      const ct = await encryptChunk(this.keys[chunk.id], nonce, payload);
       ch.send(encodeChunkFrame(chunk.id, nonce, ct));
       sent += chunk.size;
       onProgress({ sent, total: file.size });
@@ -146,8 +151,9 @@ export class Sender {
       const bytes = new Uint8Array(
         await this.file.slice(chunk.offset, chunk.offset + chunk.size).arrayBuffer()
       );
+      const payload = chunk.encoding === 1 ? await deflate(bytes) : bytes;
       const nonce = makeNonce(this.noncePrefix, chunk.id);
-      const ct = await encryptChunk(this.keys[chunk.id], nonce, bytes);
+      const ct = await encryptChunk(this.keys[chunk.id], nonce, payload);
       ch.send(encodeChunkFrame(chunk.id, nonce, ct));
     }
   }
@@ -179,6 +185,16 @@ export class Sender {
       };
     });
   }
+}
+
+// deflate-raw via native CompressionStream (zstd-WASM is a drop-in swap
+// behind this same helper when we want max ratio)
+async function deflate(bytes: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+  const cs = new CompressionStream('deflate-raw');
+  const w = cs.writable.getWriter();
+  void w.write(bytes);
+  void w.close();
+  return new Uint8Array(await new Response(cs.readable).arrayBuffer());
 }
 
 // ---------------- receiver ----------------
@@ -237,7 +253,8 @@ export class Receiver {
     const meta = this.ledger.chunks[chunkId];
     if (!meta) return this.isComplete();
 
-    const plaintext = await decryptChunk(this.keys[chunkId], nonce, ciphertext); // GCM verifies
+    const payload = await decryptChunk(this.keys[chunkId], nonce, ciphertext); // GCM verifies
+    const plaintext = await decompressIf(meta.encoding as 0 | 1, payload);
     const hash = await sha256(plaintext);
     if (b64uEncode(hash) !== meta.sha256) return this.isComplete(); // hash mismatch — drop
 

@@ -122,7 +122,7 @@ export interface LedgerEntry {
   size: number;
   merkleRoot: string; // b64u — must equal the link's m param
   noncePrefix: string; // b64u — 8-byte GCM nonce prefix
-  chunks: { id: number; offset: number; size: number; sha256: string }[];
+  chunks: { id: number; offset: number; size: number; encoding: number; sha256: string }[];
 }
 
 export function encodeLedger(entry: LedgerEntry): Uint8Array<ArrayBuffer> {
