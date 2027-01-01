@@ -4,6 +4,7 @@ import { RoomDO } from './room';
 import { BudgetDO } from './budget';
 import { LimitsDO } from './limits';
 import { mintTurnCredentials } from './turn';
+import { verifyDiscordSignature, piCommandResponse, type Interaction } from './discord';
 export { RoomDO, BudgetDO, LimitsDO };
 
 interface Env {
@@ -16,6 +17,9 @@ interface Env {
   CF_ACCOUNT_ID: string; // empty = Cloudflare Calls TURN disabled (free default)
   CF_CALLS_APP_ID: string;
   CF_API_TOKEN: string;
+  DISCORD_PUBLIC_KEY: string; // empty = bot disabled
+  DISCORD_APPLICATION_ID: string;
+  PUBLIC_ORIGIN: string; // e.g. https://pi2pi.app — used in bot reply links
 }
 
 export default {
@@ -95,6 +99,45 @@ export default {
       const id = env.BUDGET.idFromName('global');
       const resp = await env.BUDGET.get(id).fetch('https://budget/status');
       return new Response(resp.body, { headers: { ...cors, 'Content-Type': 'application/json' } });
+    }
+
+    // ---- POST /interactions — Discord bot (M7). The bot is a link
+    // dispenser only: rooms are limited per Discord user id through the
+    // same LimitsDO walls, and files never touch Discord or this Worker. ----
+    if (url.pathname === '/interactions' && request.method === 'POST') {
+      if (!env.DISCORD_PUBLIC_KEY) {
+        return new Response(JSON.stringify({ error: 'bot-not-configured' }), { status: 501 });
+      }
+      const timestamp = request.headers.get('X-Signature-Timestamp') ?? '';
+      const signature = request.headers.get('X-Signature-Ed25519') ?? '';
+      const body = await request.text();
+      const valid = await verifyDiscordSignature(env.DISCORD_PUBLIC_KEY, timestamp, signature, body);
+      if (!valid) return new Response('invalid signature', { status: 401 });
+
+      const interaction = JSON.parse(body) as Interaction;
+      if (interaction.type === 1) {
+        return Response.json({ type: 1 }); // PING -> PONG
+      }
+      if (interaction.type === 2 && interaction.data?.name === 'pi') {
+        const userId = interaction.user?.id ?? interaction.member?.user?.id ?? 'unknown';
+        // rate-limit per Discord user (not IP) through the same LimitsDO
+        const limitsId = env.LIMITS.idFromName('discord:' + userId);
+        const limits = await env.LIMITS.get(limitsId).fetch('https://limits/check-room', { method: 'POST' });
+        if (!limits.ok) {
+          return Response.json({
+            type: 4,
+            data: {
+              flags: 64,
+              content: '⏳ Rate limit reached — try again later. (Free tier walls.)',
+            },
+          });
+        }
+        const roomCode = newRoomCode();
+        const id = env.ROOM.idFromName(roomCode);
+        await env.ROOM.get(id).fetch(`https://room/${roomCode}/touch`);
+        return Response.json(piCommandResponse(env.PUBLIC_ORIGIN || url.origin, roomCode));
+      }
+      return Response.json({ type: 5 }); // unknown command -> deferred no-op
     }
 
     // ---- GET /turn-credentials?bytes=N — mint TURN creds behind the

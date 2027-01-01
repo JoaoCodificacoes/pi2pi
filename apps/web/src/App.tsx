@@ -47,12 +47,15 @@ function fmt(n: number): string {
 export function App() {
   const path = location.pathname;
   const receiveMatch = path.match(/^\/r\/([A-Za-z0-9]{6,64})$/);
-  return receiveMatch ? <ReceiverView roomCode={receiveMatch[1]} /> : <SenderView />;
+  // /r/<code> WITH a key fragment = receiver; WITHOUT = the sender side of
+  // a bot-dispensed room (open link -> drop file here -> link gains #k=&m=)
+  if (receiveMatch && parseLinkFragment()) return <ReceiverView roomCode={receiveMatch[1]} />;
+  return <SenderView presetRoomCode={receiveMatch?.[1]} />;
 }
 
 // ---------------- sender ----------------
 
-function SenderView() {
+function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
   const [file, setFile] = useState<File | null>(null);
   const [phase, setPhase] = useState<Phase>('idle');
   const [link, setLink] = useState('');
@@ -84,7 +87,8 @@ function SenderView() {
     setPhase('preparing');
     try {
       const armed = await armTransfer(file); // CDC chunks + hashes + merkle root
-      const roomCode = await createRoom();
+      // bot-dispensed rooms reuse the room code the bot already gave out
+      const roomCode = presetRoomCode ?? (await createRoom());
       setLink(buildLink(location.origin, roomCode, armed.seed, armed.merkleRoot));
       setPhase('armed');
 
