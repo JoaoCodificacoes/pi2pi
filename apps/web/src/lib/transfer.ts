@@ -266,7 +266,14 @@ export class Receiver {
         const dir = await w.showDirectoryPicker({ mode: 'readwrite' });
         this.writers = [];
         for (const f of this.ledger.files) {
-          const handle = await dir.getFileHandle(f.name, { create: true });
+          // path-named entries ("folder/sub/file.txt") need nested dirs
+          const parts = f.name.split('/');
+          const fileName = parts.pop()!;
+          let d: FileSystemDirectoryHandle = dir;
+          for (const part of parts) {
+            d = await d.getDirectoryHandle(part, { create: true });
+          }
+          const handle = await d.getFileHandle(fileName, { create: true });
           this.writers.push(await handle.createWritable());
         }
         this.useFsa = true;
