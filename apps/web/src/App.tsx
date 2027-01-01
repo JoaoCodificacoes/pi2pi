@@ -58,6 +58,7 @@ export function App() {
 function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
   const [files, setFiles] = useState<File[]>([]);
   const [dragOver, setDragOver] = useState(false);
+  const usedPresetRef = useRef(false);
   const [phase, setPhase] = useState<Phase>('idle');
   const [link, setLink] = useState('');
   const [progress, setProgress] = useState<Progress>({ sent: 0, total: 0 });
@@ -163,8 +164,13 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
     setPhase('preparing');
     try {
       const armed = await armTransfer(files); // CDC chunks + hashes + merkle root
-      // bot-dispensed rooms reuse the room code the bot already gave out
-      const roomCode = presetRoomCode ?? (await createRoom());
+      // a URL room code (bot-dispensed) is consumed only on the FIRST arm
+      // from this page — re-arming always creates a fresh room, otherwise
+      // stale rooms recycle the same link forever
+      const roomCode =
+        presetRoomCode && !usedPresetRef.current
+          ? (usedPresetRef.current = true, presetRoomCode)
+          : await createRoom();
       setLink(buildLink(location.origin, roomCode, armed.seed, armed.merkleRoot));
       setPhase('armed');
 
