@@ -143,5 +143,7 @@ export type SignalMessage =
   | { kind: 'sdp'; from: 'sender' | 'receiver'; sdp: string }
   | { kind: 'ice'; from: 'sender' | 'receiver'; candidate: RTCIceCandidateInit }
   | { kind: 'peer-left'; ridx?: number }
+  | { kind: 'peer-joined'; ridx: number }
+  | { kind: 'error'; message: string }
   | { kind: 'ice'; from: 'sender' | 'receiver'; to?: number; ridx?: number; candidate: RTCIceCandidateInit }
   | { kind: 'error'; message: string };

@@ -73,6 +73,22 @@ export class RoomDO {
     const hello: SignalMessage = { kind: 'hello-role', role, ridx };
     server.send(JSON.stringify(hello));
 
+    if (role === 'sender') {
+      // late sender: announce every receiver already waiting in the room
+      for (const [existingRidx] of this.receivers) {
+        server.send(JSON.stringify({ kind: 'peer-joined', ridx: existingRidx } satisfies SignalMessage));
+      }
+    } else {
+      if (this.sender) {
+        // THE critical path: tell the sender a π just joined so it creates
+        // the per-receiver RTCPeerConnection and sends the offer
+        this.sender.send(JSON.stringify({ kind: 'peer-joined', ridx } satisfies SignalMessage));
+      } else {
+        // nobody armed this room — tell the receiver instead of hanging
+        server.send(JSON.stringify({ kind: 'error', message: 'sender-not-online' } satisfies SignalMessage));
+      }
+    }
+
     return new Response(null, { status: 101, webSocket: client });
   }
 

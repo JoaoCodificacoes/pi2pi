@@ -63,6 +63,7 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
   const [progress, setProgress] = useState<Progress>({ sent: 0, total: 0 });
   const [error, setError] = useState('');
   const [qr, setQr] = useState('');
+  const [copied, setCopied] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const dirRef = useRef<HTMLInputElement>(null);
 
@@ -125,6 +126,28 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
       }
     }
     return out;
+  }
+
+  async function copyLink(url: string) {
+    try {
+      await navigator.clipboard.writeText(url);
+    } catch {
+      // clipboard API blocked/unavailable: legacy fallback
+      const ta = document.createElement('textarea');
+      ta.value = url;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+      } catch {
+        /* last resort: user selects the text below */
+      }
+      document.body.removeChild(ta);
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
   }
 
   function addFiles(incoming: File[]) {
@@ -205,7 +228,10 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
 
       rc.on(async (msg) => {
         const ridx = (msg as { ridx?: number; to?: number }).ridx ?? (msg as { to?: number }).to ?? 0;
-        if (msg.kind === 'sdp' && msg.from === 'receiver') {
+        if (msg.kind === 'peer-joined') {
+          // a π opened the link: create its session + send the offer now
+          await ensureSession(ridx);
+        } else if (msg.kind === 'sdp' && msg.from === 'receiver') {
           const session = await ensureSession(ridx);
           await session.pc.setRemoteDescription({ type: 'answer', sdp: (msg as { sdp: string }).sdp });
         } else if (msg.kind === 'ice' && msg.from === 'receiver') {
@@ -326,9 +352,12 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
           <p className="status">
             Armed. Zero bytes move until a π opens this — keep this tab open.
           </p>
-          <div className="link" onClick={() => navigator.clipboard?.writeText(link)}>
-            {link || 'arming…'} <span style={{ color: '#8a91a6' }}>(click to copy)</span>
+          <div className="link" title="Select and copy manually if the button fails">
+            {link || 'arming…'}
           </div>
+          <button className="secondary" onClick={() => copyLink(link)}>
+            {copied ? 'Copied ✓' : 'Copy link'}
+          </button>
           {qr && (
             <div style={{ textAlign: 'center', marginTop: 16 }}>
               <img src={qr} alt="room QR" width={180} height={180} />
@@ -449,6 +478,14 @@ function ReceiverView({ roomCode }: { roomCode: string }) {
             setError('sender left before the file finished');
             setPhase('error');
           }
+        } else if (msg.kind === 'error') {
+          const message = (msg as { message: string }).message;
+          setError(
+            message === 'sender-not-online'
+              ? "No sender in this room — ask them to re-open their armed tab (or re-arm a fresh link). P2P means their browser must be open."
+              : message
+          );
+          setPhase('error');
         }
       });
     } catch (e) {
