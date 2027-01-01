@@ -3,6 +3,7 @@
 import { RoomDO } from './room';
 import { BudgetDO } from './budget';
 import { LimitsDO } from './limits';
+import { mintTurnCredentials } from './turn';
 export { RoomDO, BudgetDO, LimitsDO };
 
 interface Env {
@@ -12,6 +13,9 @@ interface Env {
   MAX_ROOMS_PER_HOUR_IP: string;
   MAX_ROOMS_PER_DAY_IP: string;
   TURNSTILE_SECRET_KEY: string; // empty = Turnstile disabled (dev)
+  CF_ACCOUNT_ID: string; // empty = Cloudflare Calls TURN disabled (free default)
+  CF_CALLS_APP_ID: string;
+  CF_API_TOKEN: string;
 }
 
 export default {
@@ -91,6 +95,25 @@ export default {
       const id = env.BUDGET.idFromName('global');
       const resp = await env.BUDGET.get(id).fetch('https://budget/status');
       return new Response(resp.body, { headers: { ...cors, 'Content-Type': 'application/json' } });
+    }
+
+    // ---- GET /turn-credentials?bytes=N — mint TURN creds behind the
+    // budget kill-switch (PLAN §5). Answer with turn:false when TURN is not
+    // configured — clients then run STUN-only direct connections. ----
+    if (url.pathname === '/turn-credentials') {
+      const bytes = parseInt(url.searchParams.get('bytes') ?? '0', 10) || 0;
+      const result = await mintTurnCredentials(
+        {
+          CF_ACCOUNT_ID: env.CF_ACCOUNT_ID,
+          CF_CALLS_APP_ID: env.CF_CALLS_APP_ID,
+          CF_API_TOKEN: env.CF_API_TOKEN,
+        },
+        env.BUDGET,
+        bytes
+      );
+      return new Response(JSON.stringify(result), {
+        headers: { ...cors, 'Content-Type': 'application/json' },
+      });
     }
 
     // ---- GET /health ----

@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 import { RoomConnection, createRoom } from './lib/signal';
 import { Receiver, Sender, armTransfer, type Progress } from './lib/transfer';
 import { buildLink, parseLinkFragment, b64uDecode } from './lib/crypto';
+import { probeHealth, type Health } from './lib/diag';
 import { decodeFrame, FrameType } from '../../../packages/protocol/src/index';
 
 type Phase =
@@ -17,12 +18,25 @@ type Phase =
 
 const CHANNELS = 5; // id 0 = control, ids 1..4 = data (SPEC §1)
 
-const ICE: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.cloudflare.com:3478' },
-    { urls: 'stun:stun.l.google.com:19302' },
-  ],
-};
+const STUN: RTCIceServer[] = [
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.l.google.com:19302' },
+];
+
+/** STUN + (budget-gated, lazily-minted) TURN. TURN absent by default —
+ *  the Worker refuses to mint unless the reserve clears the kill-switch. */
+async function buildIce(bytes: number): Promise<RTCConfiguration> {
+  try {
+    const r = await fetch(`/turn-credentials?bytes=${bytes}`);
+    const t = (await r.json()) as { turn: boolean; iceServers?: RTCIceServer[] };
+    if (t.turn && t.iceServers?.length) {
+      return { iceServers: [...STUN, ...t.iceServers] };
+    }
+  } catch {
+    /* STUN-only is fine */
+  }
+  return { iceServers: STUN };
+}
 
 function fmt(n: number): string {
   if (n > 1024 ** 3) return (n / 1024 ** 3).toFixed(1) + ' GB';
@@ -75,7 +89,7 @@ function SenderView() {
       setPhase('armed');
 
       const rc = await RoomConnection.connect(roomCode);
-      const pc = new RTCPeerConnection(ICE);
+      const pc = new RTCPeerConnection(await buildIce(file.size));
       const sender = new Sender(armed.seed);
       const channels = sender.attach(pc, CHANNELS, 512 * 1024);
       const control = channels[0];
@@ -185,6 +199,7 @@ function ReceiverView({ roomCode }: { roomCode: string }) {
   const [progress, setProgress] = useState<Progress>({ sent: 0, total: 0 });
   const [error, setError] = useState('');
   const [mode, setMode] = useState<'fsa' | 'memory' | ''>('');
+  const [health, setHealth] = useState<Health>({ connType: 'unknown', hint: '' });
   const startedRef = useRef(false);
 
   async function catchFile() {
@@ -199,7 +214,7 @@ function ReceiverView({ roomCode }: { roomCode: string }) {
     }
     try {
       const rc = await RoomConnection.connect(roomCode);
-      const pc = new RTCPeerConnection(ICE);
+      const pc = new RTCPeerConnection(await buildIce(0));
       const receiver = new Receiver(b64uDecode(frag.k), frag.m);
 
       // negotiated channels must match the sender's ids exactly
@@ -264,6 +279,10 @@ function ReceiverView({ roomCode }: { roomCode: string }) {
         ch.onmessage = (ev) => control.onmessage?.(ev);
       });
 
+      const probe = setInterval(async () => {
+        if (pc.connectionState === 'connected') setHealth(await probeHealth(pc));
+      }, 3000);
+
       rc.on(async (msg) => {
         if (msg.kind === 'sdp' && msg.from === 'sender') {
           await pc.setRemoteDescription({ type: 'offer', sdp: (msg as { sdp: string }).sdp });
@@ -305,6 +324,7 @@ function ReceiverView({ roomCode }: { roomCode: string }) {
       {phase === 'transferring' && (
         <>
           <ProgressView p={progress} label="Catching" />
+          {health.connType !== 'unknown' && <p className="status">{health.hint}</p>}
           {mode === 'memory' && progress.total > 2 * 1024 ** 3 && (
             <p className="status warn">
               Browser without disk-streaming — over 2 GB may fail. Chromium recommended for big files.
