@@ -1,12 +1,17 @@
 // π2π Worker — signaling + room creation only. No file data passes here.
 
 import { RoomDO } from './room';
-export { RoomDO };
+import { BudgetDO } from './budget';
+import { LimitsDO } from './limits';
+export { RoomDO, BudgetDO, LimitsDO };
 
 interface Env {
   ROOM: DurableObjectNamespace;
+  BUDGET: DurableObjectNamespace;
+  LIMITS: DurableObjectNamespace;
   MAX_ROOMS_PER_HOUR_IP: string;
   MAX_ROOMS_PER_DAY_IP: string;
+  TURNSTILE_SECRET_KEY: string; // empty = Turnstile disabled (dev)
 }
 
 export default {
@@ -24,12 +29,35 @@ export default {
     // ---- POST /rooms — create a room, returns { roomCode } ----
     if (url.pathname === '/rooms' && request.method === 'POST') {
       const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
-      if (!(await checkRoomLimits(env, ip))) {
-        return new Response(JSON.stringify({ error: 'rate-limited' }), {
-          status: 429,
-          headers: { ...cors, 'Content-Type': 'application/json', 'Retry-After': '3600' },
+
+      // 1. durable per-IP rate limit (LimitsDO)
+      const limitsId = env.LIMITS.idFromName(ip);
+      const limits = await env.LIMITS.get(limitsId).fetch('https://limits/check-room', { method: 'POST' });
+      if (!limits.ok) {
+        return new Response(limits.body, {
+          status: limits.status,
+          headers: { ...cors, 'Content-Type': 'application/json', 'Retry-After': limits.headers.get('Retry-After') ?? '3600' },
         });
       }
+
+      // 2. Turnstile human check (when configured — set TURNSTILE_SECRET_KEY
+      //    in the dashboard/vars to enable; dev runs without it)
+      if (env.TURNSTILE_SECRET_KEY) {
+        const token = request.headers.get('x-turnstile-token') ?? '';
+        const verify = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ secret: env.TURNSTILE_SECRET_KEY, response: token, remoteip: ip }),
+        });
+        const { success } = (await verify.json()) as { success: boolean };
+        if (!success) {
+          return new Response(JSON.stringify({ error: 'turnstile-failed' }), {
+            status: 403,
+            headers: { ...cors, 'Content-Type': 'application/json' },
+          });
+        }
+      }
+
       const roomCode = newRoomCode();
       const id = env.ROOM.idFromName(roomCode);
       await env.ROOM.get(id).fetch(`https://room/${roomCode}/touch`);
@@ -45,6 +73,26 @@ export default {
       return env.ROOM.get(id).fetch(request);
     }
 
+    // ---- POST /budget/reserve — pre-reserve TURN bytes (used by the
+    // TURN credential minting path in M6; the kill-switch that guarantees
+    // no TURN overage billing) ----
+    if (url.pathname === '/budget/reserve' && request.method === 'POST') {
+      const id = env.BUDGET.idFromName('global');
+      const resp = await env.BUDGET.get(id).fetch(new Request('https://budget/reserve', {
+        method: 'POST',
+        body: await request.text(),
+        headers: { 'Content-Type': 'application/json' },
+      }));
+      return new Response(resp.body, { status: resp.status, headers: { ...cors, 'Content-Type': 'application/json' } });
+    }
+
+    // ---- GET /budget/status — global TURN kill-switch state ----
+    if (url.pathname === '/budget/status') {
+      const id = env.BUDGET.idFromName('global');
+      const resp = await env.BUDGET.get(id).fetch('https://budget/status');
+      return new Response(resp.body, { headers: { ...cors, 'Content-Type': 'application/json' } });
+    }
+
     // ---- GET /health ----
     if (url.pathname === '/health') return new Response('ok');
 
@@ -58,26 +106,4 @@ function newRoomCode(): string {
   const bytes = new Uint8Array(12);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => alphabet[b % 62]).join('');
-}
-
-// M4 moves this into per-IP DO counters; simple in-memory guard for M1.
-const ipHits = new Map<string, { hour: number; hourTs: number; day: number; dayTs: number }>();
-async function checkRoomLimits(env: Env, ip: string): Promise<boolean> {
-  const now = Date.now();
-  const rec = ipHits.get(ip) ?? { hour: 0, hourTs: now, day: 0, dayTs: now };
-  if (now - rec.hourTs > 3600_000) {
-    rec.hour = 0;
-    rec.hourTs = now;
-  }
-  if (now - rec.dayTs > 86400_000) {
-    rec.day = 0;
-    rec.dayTs = now;
-  }
-  const maxHour = parseInt(env.MAX_ROOMS_PER_HOUR_IP, 10) || 5;
-  const maxDay = parseInt(env.MAX_ROOMS_PER_DAY_IP, 10) || 20;
-  if (rec.hour >= maxHour || rec.day >= maxDay) return false;
-  rec.hour++;
-  rec.day++;
-  ipHits.set(ip, rec);
-  return true;
 }
