@@ -4,8 +4,8 @@ compatibility_date = "2025-06-01"
 
 # Billing walls (M4 wires enforcement; limits are env-driven from day one)
 [vars]
-MAX_ROOMS_PER_HOUR_IP = "5"
-MAX_ROOMS_PER_DAY_IP = "20"
+MAX_ROOMS_PER_HOUR_IP = "30"
+MAX_ROOMS_PER_DAY_IP = "200"
 MAX_CONCURRENT_ROOMS_IP = "2"
 MAX_TURN_BYTES_PER_TRANSFER = "10737418240"
 MAX_TURN_BYTES_PER_IP_DAY = "53687091200"

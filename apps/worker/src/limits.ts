@@ -35,7 +35,7 @@ export class LimitsDO {
     const now = Date.now();
     const maxHour = parseInt(this.env.MAX_ROOMS_PER_HOUR_IP ?? '5', 10);
     const maxDay = parseInt(this.env.MAX_ROOMS_PER_DAY_IP ?? '20', 10);
-    const s = (await this.state.storage.get<IpState>('ip')) ?? {
+    const s = (await this.state.storage.get<IpState>('v2')) ?? {
       roomsHour: 0,
       roomsHourTs: now,
       roomsDay: 0,
@@ -60,15 +60,15 @@ export class LimitsDO {
 
     if (s.roomsHour >= maxHour || s.roomsDay >= maxDay) {
       s.violations++;
-      // 3+ violations -> 24h block
-      if (s.violations >= 3) s.blockedUntil = now + 86400_000;
-      await this.state.storage.put('ip', s);
+      // only sustained abuse (10+ denied attempts) escalates to a 24h block
+      if (s.violations >= 10) s.blockedUntil = now + 86400_000;
+      await this.state.storage.put('v2', s);
       return this.deny(429, 'rate-limited', Math.max(3600 - Math.floor((now - s.roomsHourTs) / 1000), 60));
     }
 
     s.roomsHour++;
     s.roomsDay++;
-    await this.state.storage.put('ip', s);
+    await this.state.storage.put('v2', s);
     return new Response(JSON.stringify({ ok: true }), {
       headers: { 'Content-Type': 'application/json' },
     });

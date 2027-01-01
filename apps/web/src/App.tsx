@@ -163,14 +163,18 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
     if (files.length === 0) return;
     setPhase('preparing');
     try {
+      let roomCode: string;
+      try {
+        roomCode =
+          presetRoomCode && !usedPresetRef.current
+            ? (usedPresetRef.current = true, presetRoomCode)
+            : await createRoom();
+      } catch {
+        setError('Room creation refused — you hit the free-tier rate limit (30 rooms/hour). Wait a bit and try again.');
+        setPhase('error');
+        return;
+      }
       const armed = await armTransfer(files); // CDC chunks + hashes + merkle root
-      // a URL room code (bot-dispensed) is consumed only on the FIRST arm
-      // from this page — re-arming always creates a fresh room, otherwise
-      // stale rooms recycle the same link forever
-      const roomCode =
-        presetRoomCode && !usedPresetRef.current
-          ? (usedPresetRef.current = true, presetRoomCode)
-          : await createRoom();
       setLink(buildLink(location.origin, roomCode, armed.seed, armed.merkleRoot));
       setPhase('armed');
 
