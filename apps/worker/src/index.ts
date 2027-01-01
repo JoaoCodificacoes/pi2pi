@@ -38,8 +38,8 @@ export default {
       });
     }
 
-    // ---- GET /r/<roomCode>/ws — upgrade into the room's DO ----
-    const match = url.pathname.match(/^\/r\/([A-Za-z0-9]{6,64})\/ws$/);
+    // ---- GET /r/<roomCode>[/...] — forward into the room's DO (ws + touch) ----
+    const match = url.pathname.match(/^\/r\/([A-Za-z0-9]{6,64})(?:\/|$)/);
     if (match) {
       const id = env.ROOM.idFromName(match[1]);
       return env.ROOM.get(id).fetch(request);

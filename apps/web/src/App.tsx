@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import { RoomConnection, createRoom } from './lib/signal';
 import { Receiver, Sender, armTransfer, type Progress } from './lib/transfer';
 import { buildLink, parseLinkFragment, b64uDecode } from './lib/crypto';
@@ -43,7 +44,26 @@ function SenderView() {
   const [link, setLink] = useState('');
   const [progress, setProgress] = useState<Progress>({ sent: 0, total: 0 });
   const [error, setError] = useState('');
+  const [qr, setQr] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+
+  // M3: warn before abandoning an armed/live transfer (zero-storage means
+  // closing the tab kills the source — recipients lose the file)
+  useEffect(() => {
+    const active = phase === 'armed' || phase === 'transferring';
+    const handler = (e: BeforeUnloadEvent) => {
+      if (active) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    if (active) window.addEventListener('beforeunload', handler);
+    return () => window.removeEventListener('beforeunload', handler);
+  }, [phase]);
+
+  useEffect(() => {
+    if (link) void QRCode.toDataURL(link, { width: 220, margin: 1, color: { dark: '#e8eaf0', light: '#0b0d12' } }).then(setQr);
+  }, [link]);
 
   async function arm() {
     if (!file) return;
@@ -142,6 +162,12 @@ function SenderView() {
           <div className="link" onClick={() => navigator.clipboard?.writeText(link)}>
             {link || 'arming…'} <span style={{ color: '#8a91a6' }}>(click to copy)</span>
           </div>
+          {qr && (
+            <div style={{ textAlign: 'center', marginTop: 16 }}>
+              <img src={qr} alt="room QR" width={180} height={180} />
+            </div>
+          )}
+          <p className="status">Room expires in 24h — nothing is stored anywhere.</p>
         </>
       )}
 

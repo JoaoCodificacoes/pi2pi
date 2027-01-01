@@ -26,6 +26,12 @@ export class RoomDO {
     if (url.pathname.endsWith('/ws') && request.headers.get('Upgrade') === 'websocket') {
       return this.handleWs(request);
     }
+    // /touch: materialize the room (set the TTL alarm) without opening a socket
+    if (url.pathname.endsWith('/touch')) {
+      await this.state.storage.setAlarm(Date.now() + TTL_MS);
+      this.alarmSet = true;
+      return new Response('ok');
+    }
     return new Response('not found', { status: 404 });
   }
 
@@ -86,7 +92,8 @@ export class RoomDO {
         /* peer gone */
       }
     }
-    if (this.sockets.size === 0) await this.state.storage.setAlarm(Date.now() + 60_000);
+    // NOTE: an empty room still lives until its 24h TTL — join-anytime
+    // semantics mean the sender may reconnect or a new π may arrive.
   }
 
   async webSocketError(_ws: WebSocket): Promise<void> {
@@ -94,7 +101,9 @@ export class RoomDO {
   }
 
   async alarm(): Promise<void> {
-    // M3: delete storage. For now, close any lingering sockets on TTL.
+    // TTL: close lingering sockets and delete all room storage (M3).
+    // After this the DO is evictable and the room code is dead — leaving
+    // nothing behind, per the zero-storage design.
     for (const ws of this.sockets.values()) {
       try {
         ws.close(1000, 'expired');
@@ -103,6 +112,7 @@ export class RoomDO {
       }
     }
     this.sockets.clear();
+    await this.state.storage.deleteAll();
   }
 
   private roleOf(ws: WebSocket): Role {
