@@ -56,7 +56,7 @@ export function App() {
 // ---------------- sender ----------------
 
 function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
   const [phase, setPhase] = useState<Phase>('idle');
   const [link, setLink] = useState('');
   const [progress, setProgress] = useState<Progress>({ sent: 0, total: 0 });
@@ -83,17 +83,17 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
   }, [link]);
 
   async function arm() {
-    if (!file) return;
+    if (files.length === 0) return;
     setPhase('preparing');
     try {
-      const armed = await armTransfer(file); // CDC chunks + hashes + merkle root
+      const armed = await armTransfer(files); // CDC chunks + hashes + merkle root
       // bot-dispensed rooms reuse the room code the bot already gave out
       const roomCode = presetRoomCode ?? (await createRoom());
       setLink(buildLink(location.origin, roomCode, armed.seed, armed.merkleRoot));
       setPhase('armed');
 
       const rc = await RoomConnection.connect(roomCode);
-      const ice = await buildIce(file.size);
+      const ice = await buildIce(armed.ledger.totalSize);
 
       // M8 fan-out: one RTCPeerConnection + Sender per receiver slot (ridx).
       // Every π that opens the link gets its own session; the sender's
@@ -107,7 +107,7 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
         const ps = [...sessionProgress.values()];
         setProgress({
           sent: Math.round(ps.reduce((a, p) => a + p.sent, 0) / ps.length),
-          total: file.size,
+          total: armed.ledger.totalSize,
         });
       };
 
@@ -125,7 +125,7 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
         };
         control.onopen = async () => {
           setPhase('transferring');
-          await sender.start(file, armed.ledger, (p) => {
+          await sender.start(files, armed.ledger, (p) => {
             sessionProgress.set(ridx, p);
             aggregate();
           });
@@ -189,21 +189,30 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
       {phase === 'idle' && (
         <>
           <div className="drop" onClick={() => inputRef.current?.click()}>
-            <b>Drop a file</b> or click to choose — any size, nothing is uploaded anywhere
+            <b>Drop files</b> or click to choose — any size, nothing is uploaded anywhere.
+            Multiple files arrive zipped as one download.
           </div>
           <input
             ref={inputRef}
             type="file"
+            multiple
             hidden
-            onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+            onChange={(e) => setFiles(Array.from(e.target.files ?? []))}
           />
-          {file && (
-            <div className="file">
-              <span className="name">{file.name}</span>
-              <span className="size">{fmt(file.size)}</span>
+          {files.length > 0 && (
+            <div>
+              {files.map((f) => (
+                <div className="file" key={f.name + f.size}>
+                  <span className="name">{f.name}</span>
+                  <span className="size">{fmt(f.size)}</span>
+                </div>
+              ))}
+              <p className="status">
+                {files.length} file{files.length > 1 ? 's' : ''} · {fmt(files.reduce((a, f) => a + f.size, 0))} total
+              </p>
             </div>
           )}
-          <button disabled={!file} onClick={arm}>
+          <button disabled={files.length === 0} onClick={arm}>
             Arm link
           </button>
         </>
@@ -285,7 +294,7 @@ function ReceiverView({ roomCode }: { roomCode: string }) {
               return;
             }
             control.send(new Uint8Array([FrameType.LEDGER_ACK]));
-            const mode = await receiver.openDestination('pi2pi-file', receiver.ledger?.size ?? 0);
+            const mode = await receiver.openDestination();
             setMode(mode);
             setPhase('transferring');
             ackTimer = setInterval(() => {
