@@ -1,0 +1,9 @@
+# index.html must never be cached — it references the fingerprinted JS
+/index.html
+  Cache-Control: no-cache, no-store, must-revalidate
+/
+  Cache-Control: no-cache, no-store, must-revalidate
+
+# fingerprinted assets are immutable — cache forever
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
