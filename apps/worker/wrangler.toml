@@ -1,0 +1,33 @@
+name = "pi2pi-worker"
+main = "src/index.ts"
+compatibility_date = "2025-06-01"
+
+# Billing walls (M4 wires enforcement; limits are env-driven from day one)
+[vars]
+MAX_ROOMS_PER_HOUR_IP = "5"
+MAX_ROOMS_PER_DAY_IP = "20"
+MAX_CONCURRENT_ROOMS_IP = "2"
+MAX_TURN_BYTES_PER_TRANSFER = "10737418240"
+MAX_TURN_BYTES_PER_IP_DAY = "53687091200"
+GLOBAL_TURN_BUDGET_BYTES = "966367641600"
+ROOM_TTL_SECONDS = "86400"
+
+[[durable_objects.bindings]]
+name = "ROOM"
+class_name = "RoomDO"
+
+[[durable_objects.bindings]]
+name = "BUDGET"
+class_name = "BudgetDO"
+
+[[durable_objects.bindings]]
+name = "LIMITS"
+class_name = "LimitsDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RoomDO"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["BudgetDO", "LimitsDO"]
