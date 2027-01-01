@@ -57,6 +57,7 @@ export function App() {
 
 function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
   const [files, setFiles] = useState<File[]>([]);
+  const [dragOver, setDragOver] = useState(false);
   const [phase, setPhase] = useState<Phase>('idle');
   const [link, setLink] = useState('');
   const [progress, setProgress] = useState<Progress>({ sent: 0, total: 0 });
@@ -81,6 +82,14 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
   useEffect(() => {
     if (link) void QRCode.toDataURL(link, { width: 220, margin: 1, color: { dark: '#e8eaf0', light: '#0b0d12' } }).then(setQr);
   }, [link]);
+
+  function addFiles(incoming: File[]) {
+    if (incoming.length === 0) return;
+    setFiles((prev) => {
+      const seen = new Set(prev.map((f) => f.name + ':' + f.size));
+      return [...prev, ...incoming.filter((f) => !seen.has(f.name + ':' + f.size))];
+    });
+  }
 
   async function arm() {
     if (files.length === 0) return;
@@ -188,27 +197,52 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
 
       {phase === 'idle' && (
         <>
-          <div className="drop" onClick={() => inputRef.current?.click()}>
-            <b>Drop files</b> or click to choose — any size, nothing is uploaded anywhere.
-            Multiple files arrive zipped as one download.
+          <div
+            className="drop"
+            style={dragOver ? { borderColor: '#7aa2ff', background: '#151a26' } : undefined}
+            onClick={() => inputRef.current?.click()}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOver(true);
+            }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragOver(false);
+              addFiles(Array.from(e.dataTransfer.files));
+            }}
+          >
+            <b>Drop files here</b> — or click to choose. Select as many as you
+            want; they arrive to your friends as one zip. Nothing is uploaded anywhere.
           </div>
           <input
             ref={inputRef}
             type="file"
             multiple
             hidden
-            onChange={(e) => setFiles(Array.from(e.target.files ?? []))}
+            onChange={(e) => {
+              addFiles(Array.from(e.target.files ?? []));
+              e.target.value = ''; // allow re-picking the same file
+            }}
           />
           {files.length > 0 && (
             <div>
-              {files.map((f) => (
-                <div className="file" key={f.name + f.size}>
+              {files.map((f, i) => (
+                <div className="file" key={f.name + ':' + f.size}>
                   <span className="name">{f.name}</span>
                   <span className="size">{fmt(f.size)}</span>
+                  <button
+                    className="secondary"
+                    style={{ width: 'auto', margin: 0, padding: '4px 10px' }}
+                    onClick={() => setFiles(files.filter((_, j) => j !== i))}
+                  >
+                    ✕
+                  </button>
                 </div>
               ))}
               <p className="status">
-                {files.length} file{files.length > 1 ? 's' : ''} · {fmt(files.reduce((a, f) => a + f.size, 0))} total
+                {files.length} file{files.length > 1 ? 's' : ''} · {fmt(files.reduce((a, f) => a + f.size, 0))} total —
+                drop or pick more to add
               </p>
             </div>
           )}
