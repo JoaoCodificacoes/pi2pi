@@ -37,4 +37,4 @@ new_sqlite_classes = ["BudgetDO", "LimitsDO"]
 [assets]
 directory = "../web/dist"
 not_found_handling = "single-page-application"
-run_worker_first = ["/rooms", "/r/*", "/interactions", "/turn-credentials", "/budget/*", "/health"]
+run_worker_first = ["/rooms", "/r/*/ws", "/interactions", "/turn-credentials", "/budget/*", "/health"]
