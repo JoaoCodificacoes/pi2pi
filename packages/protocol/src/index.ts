@@ -136,8 +136,9 @@ export function decodeLedger(payload: Uint8Array<ArrayBuffer>): LedgerEntry {
 
 // ---- signaling (room WebSocket; JSON, tiny — never file bytes) ----
 export type SignalMessage =
-  | { kind: 'hello-role'; role: 'sender' | 'receiver' }
+  | { kind: 'hello-role'; role: 'sender' | 'receiver'; ridx?: number }
   | { kind: 'sdp'; from: 'sender' | 'receiver'; sdp: string }
   | { kind: 'ice'; from: 'sender' | 'receiver'; candidate: RTCIceCandidateInit }
-  | { kind: 'peer-left' }
+  | { kind: 'peer-left'; ridx?: number }
+  | { kind: 'ice'; from: 'sender' | 'receiver'; to?: number; ridx?: number; candidate: RTCIceCandidateInit }
   | { kind: 'error'; message: string };

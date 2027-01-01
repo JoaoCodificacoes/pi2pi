@@ -12,11 +12,16 @@ type Role = 'sender' | 'receiver';
 interface SignalMessage {
   kind: string;
   from?: Role;
+  ridx?: number; // receiver slot index (multi-π rooms, M8)
   [key: string]: unknown;
 }
 
+const MAX_RECEIVERS = 16; // per room; env-tunable later
+
 export class RoomDO {
-  private sockets = new Map<Role, WebSocket>();
+  private sender: WebSocket | null = null;
+  private receivers = new Map<number, WebSocket>(); // ridx -> ws
+  private nextRidx = 1;
   private alarmSet = false;
 
   constructor(private state: DurableObjectState, private env: Record<string, string>) {}
@@ -44,17 +49,28 @@ export class RoomDO {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
 
-    // first connected socket is the sender, second the receiver (M1: 1:1)
+    // one sender, up to MAX_RECEIVERS catchers (M8 fan-out). Sockets keep
+    // their slot in the attachment so relays survive hibernation.
     let role: Role;
-    if (!this.sockets.has('sender')) role = 'sender';
-    else if (!this.sockets.has('receiver')) role = 'receiver';
-    else return new Response('room full', { status: 403 });
+    let ridx = 0;
+    if (!this.sender) {
+      role = 'sender';
+    } else {
+      if (this.receivers.size >= MAX_RECEIVERS) return new Response('room full', { status: 403 });
+      role = 'receiver';
+      ridx = this.nextRidx++;
+    }
 
     this.state.acceptWebSocket(server);
-    this.sockets.set(role, server);
-    server.serializeAttachment({ role });
+    if (role === 'sender') {
+      this.sender = server;
+      server.serializeAttachment({ role });
+    } else {
+      this.receivers.set(ridx, server);
+      server.serializeAttachment({ role, ridx });
+    }
 
-    const hello: SignalMessage = { kind: 'hello-role', role };
+    const hello: SignalMessage = { kind: 'hello-role', role, ridx };
     server.send(JSON.stringify(hello));
 
     return new Response(null, { status: 101, webSocket: client });
@@ -69,27 +85,42 @@ export class RoomDO {
       return;
     }
 
-    const role = this.roleOf(ws);
-    // relay control messages to the other peer, stamping true origin
-    const other: Role = role === 'sender' ? 'receiver' : 'sender';
-    const target = this.sockets.get(other);
-    if (!target) return;
+    const att = ws.deserializeAttachment() as { role?: Role; ridx?: number };
+    const role = att?.role ?? 'sender';
+    const ridx = att?.ridx ?? 0;
 
-    const out: SignalMessage = { ...msg, from: role };
-    if (msg.kind === 'sdp' || msg.kind === 'ice') {
-      target.send(JSON.stringify(out));
+    if (msg.kind !== 'sdp' && msg.kind !== 'ice') return;
+
+    if (role === 'sender') {
+      // sender -> specific receiver (or broadcast when untagged)
+      const out = JSON.stringify({ ...msg, from: 'sender' });
+      const targetRidx = (msg as { to?: number }).to;
+      if (typeof targetRidx === 'number' && this.receivers.has(targetRidx)) {
+        this.receivers.get(targetRidx)!.send(out);
+      } else {
+        for (const r of this.receivers.values()) {
+          try { r.send(out); } catch { /* gone */ }
+        }
+      }
+    } else if (this.sender) {
+      // receiver -> sender only, tagged with its slot so the sender can
+      // pair SDP answers / ICE candidates with the right RTCPeerConnection
+      this.sender.send(JSON.stringify({ ...msg, from: 'receiver', ridx }));
     }
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {
-    const role = this.roleOf(ws);
-    this.sockets.delete(role);
-    const other = this.sockets.get(role === 'sender' ? 'receiver' : 'sender');
-    if (other) {
-      try {
-        other.send(JSON.stringify({ kind: 'peer-left' } satisfies SignalMessage));
-      } catch {
-        /* peer gone */
+    const att = ws.deserializeAttachment() as { role?: Role; ridx?: number };
+    const role = att?.role ?? 'sender';
+    if (role === 'sender') {
+      this.sender = null;
+      for (const r of this.receivers.values()) {
+        try { r.send(JSON.stringify({ kind: 'peer-left' } satisfies SignalMessage)); } catch { /* gone */ }
+      }
+    } else {
+      this.receivers.delete(att?.ridx ?? 0);
+      if (this.sender) {
+        try { this.sender.send(JSON.stringify({ kind: 'peer-left', ridx: att?.ridx } satisfies SignalMessage)); } catch { /* gone */ }
       }
     }
     // NOTE: an empty room still lives until its 24h TTL — join-anytime
@@ -104,19 +135,16 @@ export class RoomDO {
     // TTL: close lingering sockets and delete all room storage (M3).
     // After this the DO is evictable and the room code is dead — leaving
     // nothing behind, per the zero-storage design.
-    for (const ws of this.sockets.values()) {
+    const all = [this.sender, ...this.receivers.values()];
+    for (const ws of all) {
       try {
-        ws.close(1000, 'expired');
+        ws?.close(1000, 'expired');
       } catch {
         /* already closed */
       }
     }
-    this.sockets.clear();
+    this.sender = null;
+    this.receivers.clear();
     await this.state.storage.deleteAll();
-  }
-
-  private roleOf(ws: WebSocket): Role {
-    const att = ws.deserializeAttachment() as { role?: Role } | undefined;
-    return att?.role ?? 'sender';
   }
 }

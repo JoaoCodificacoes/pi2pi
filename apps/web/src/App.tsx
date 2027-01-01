@@ -93,47 +93,86 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
       setPhase('armed');
 
       const rc = await RoomConnection.connect(roomCode);
-      const pc = new RTCPeerConnection(await buildIce(file.size));
-      const sender = new Sender(armed.seed);
-      const channels = sender.attach(pc, CHANNELS, 512 * 1024);
-      const control = channels[0];
-      control.binaryType = 'arraybuffer';
-      channels.forEach((c) => (c.binaryType = 'arraybuffer'));
+      const ice = await buildIce(file.size);
 
-      pc.onicecandidate = (e) => {
-        if (e.candidate) rc.send({ kind: 'ice', from: 'sender', candidate: e.candidate.toJSON() });
+      // M8 fan-out: one RTCPeerConnection + Sender per receiver slot (ridx).
+      // Every π that opens the link gets its own session; the sender's
+      // upload is split across active sessions until they finish.
+      const sessions = new Map<number, { pc: RTCPeerConnection; sender: Sender; done: boolean }>();
+      const sessionProgress = new Map<number, Progress>();
+
+      const aggregate = () => {
+        const active = [...sessions.values()].filter((s) => !s.done);
+        if (active.length === 0) return;
+        const ps = [...sessionProgress.values()];
+        setProgress({
+          sent: Math.round(ps.reduce((a, p) => a + p.sent, 0) / ps.length),
+          total: file.size,
+        });
       };
 
-      let ledgerSent = false;
-      const onOpen = async () => {
-        if (ledgerSent) return;
-        ledgerSent = true;
-        setPhase('transferring');
-        await sender.start(file, armed.ledger, setProgress);
-        setPhase('done');
-      };
-      control.onopen = onOpen;
-      control.onmessage = (ev) => {
-        try {
-          const frame = decodeFrame(ev.data as ArrayBuffer);
-          if (frame.type === FrameType.LEDGER_ACK || frame.type === FrameType.HAVE) {
-            sender.onControl(frame);
+      const ensureSession = async (ridx: number) => {
+        if (sessions.has(ridx)) return sessions.get(ridx)!;
+        const pc = new RTCPeerConnection(ice);
+        const sender = new Sender(armed.seed);
+        const channels = sender.attach(pc, CHANNELS, 512 * 1024);
+        const control = channels[0];
+        channels.forEach((c) => (c.binaryType = 'arraybuffer'));
+
+        pc.onicecandidate = (e) => {
+          if (e.candidate)
+            rc.send({ kind: 'ice', from: 'sender', to: ridx, candidate: e.candidate.toJSON() } as never);
+        };
+        control.onopen = async () => {
+          setPhase('transferring');
+          await sender.start(file, armed.ledger, (p) => {
+            sessionProgress.set(ridx, p);
+            aggregate();
+          });
+          const s = sessions.get(ridx);
+          if (s) s.done = true;
+          aggregate();
+          if ([...sessions.values()].every((x) => x.done)) setPhase('done');
+        };
+        control.onmessage = (ev) => {
+          try {
+            const frame = decodeFrame(ev.data as ArrayBuffer);
+            if (frame.type === FrameType.HAVE) sender.onControl(frame);
+          } catch {
+            /* ignore malformed */
           }
-        } catch {
-          /* ignore malformed */
-        }
+        };
+        sessions.set(ridx, { pc, sender, done: false });
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        rc.send({ kind: 'sdp', from: 'sender', to: ridx, sdp: offer.sdp! } as never);
+        return sessions.get(ridx)!;
       };
 
       rc.on(async (msg) => {
+        const ridx = (msg as { ridx?: number; to?: number }).ridx ?? (msg as { to?: number }).to ?? 0;
         if (msg.kind === 'sdp' && msg.from === 'receiver') {
-          await pc.setRemoteDescription({ type: 'answer', sdp: (msg as { sdp: string }).sdp });
+          const session = await ensureSession(ridx);
+          await session.pc.setRemoteDescription({ type: 'answer', sdp: (msg as { sdp: string }).sdp });
         } else if (msg.kind === 'ice' && msg.from === 'receiver') {
-          await pc.addIceCandidate((msg as { candidate: RTCIceCandidateInit }).candidate);
+          const session = await ensureSession(ridx);
+          await session.pc.addIceCandidate((msg as { candidate: RTCIceCandidateInit }).candidate);
+        } else if (msg.kind === 'peer-left') {
+          const left = (msg as { ridx?: number }).ridx;
+          if (left !== undefined) {
+            const session = sessions.get(left);
+            if (session) {
+              session.pc.close();
+              sessions.delete(left);
+              sessionProgress.delete(left);
+            }
+          }
+          if (sessions.size === 0) {
+            setPhase((phase) => (phase === 'transferring' ? 'armed' : phase));
+          }
         }
       });
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      rc.send({ kind: 'sdp', from: 'sender', sdp: offer.sdp! });
     } catch (e) {
       setError(String(e));
       setPhase('error');
