@@ -64,6 +64,7 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
   const [error, setError] = useState('');
   const [qr, setQr] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const dirRef = useRef<HTMLInputElement>(null);
 
   // M3: warn before abandoning an armed/live transfer (zero-storage means
   // closing the tab kills the source — recipients lose the file)
@@ -82,6 +83,49 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
   useEffect(() => {
     if (link) void QRCode.toDataURL(link, { width: 220, margin: 1, color: { dark: '#e8eaf0', light: '#0b0d12' } }).then(setQr);
   }, [link]);
+
+  // walk a dropped directory entry, collecting files with full relative paths
+  async function walkEntry(entry: any, prefix: string, out: File[]): Promise<void> {
+    if (entry.isFile) {
+      const file: File = await new Promise((res, rej) => entry.file(res, rej));
+      const named = new File([file], prefix + file.name, { type: file.type });
+      out.push(named);
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const batch: any[] = await new Promise((res, rej) => reader.readEntries(res, rej));
+        if (batch.length === 0) break;
+        for (const child of batch) await walkEntry(child, prefix + entry.name + '/', out);
+      }
+    }
+  }
+
+  /** Collect dropped items: folders are walked recursively, files keep names. */
+  async function collectDropped(items: DataTransferItemList): Promise<File[]> {
+    const out: File[] = [];
+    const entries: any[] = [];
+    for (const item of Array.from(items)) {
+      const entry = (item as any).webkitGetAsEntry?.();
+      if (entry) entries.push(entry);
+      else if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) out.push(f);
+      }
+    }
+    for (const entry of entries) {
+      if (entry.isFile) {
+        await walkEntry(entry, '', out);
+      } else {
+        const reader = entry.createReader();
+        for (;;) {
+          const batch: any[] = await new Promise((res, rej) => reader.readEntries(res, rej));
+          if (batch.length === 0) break;
+          for (const child of batch) await walkEntry(child, entry.name + '/', out);
+        }
+      }
+    }
+    return out;
+  }
 
   function addFiles(incoming: File[]) {
     if (incoming.length === 0) return;
@@ -206,13 +250,14 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
               setDragOver(true);
             }}
             onDragLeave={() => setDragOver(false)}
-            onDrop={(e) => {
+            onDrop={async (e) => {
               e.preventDefault();
               setDragOver(false);
-              addFiles(Array.from(e.dataTransfer.files));
+              const dropped = await collectDropped(e.dataTransfer.items);
+              addFiles(dropped);
             }}
           >
-            <b>Drop files here</b> — or click to choose. Select as many as you
+            <b>Drop files or folders here</b> — or click to choose. Select as many as you
             want; they arrive to your friends as one zip. Nothing is uploaded anywhere.
           </div>
           <input
@@ -249,6 +294,28 @@ function SenderView({ presetRoomCode }: { presetRoomCode?: string }) {
           <button disabled={files.length === 0} onClick={arm}>
             Arm link
           </button>
+          <button className="secondary" onClick={() => dirRef.current?.click()}>
+            Choose a folder instead
+          </button>
+          <input
+            ref={dirRef}
+            type="file"
+            hidden
+            multiple
+            {...({ webkitdirectory: '' } as Record<string, string>)}
+            onChange={(e) => {
+              const picked = Array.from(e.target.files ?? []).map(
+                (f) =>
+                  new File(
+                    [f],
+                    (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name,
+                    { type: f.type }
+                  )
+              );
+              addFiles(picked);
+              e.target.value = '';
+            }}
+          />
         </>
       )}
 
